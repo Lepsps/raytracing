@@ -1,0 +1,640 @@
+﻿#version 460 core
+const int DIFFUSE = 1;Обычная матовая поверхность, отражающая свет диффузно.
+const int REFLECTION = 2; Идеально зеркальная поверхность, отражающая свет зеркально.*/
+
+
+const int DIFFUSE_REFLECTION = 1;
+const int MIRROR_REFLECTION = 2;
+
+
+out vec4 FragColor; # Выходная переменная шейдера. 
+Сюда записывается итоговый цвет текущего пикселя (фрагмента).
+
+in vec3 glPosition;
+# Входная переменная из вершинного шейдера.
+# Содержит интерполированные координаты точки на полноэкранном квадрате.
+  
+# Uniform-переменная. Ее значение устанавливается из C#-кода (из `lightPosition`).
+# Представляет положение источника света в мировой системе координат сцены.
+uniform vec3 uLightPosition;
+
+// Структура для описания сферы
+struct SSphere
+{
+	vec3 Center;      // Координаты центра сферы
+	float Radius;     // Радиус сферы
+	int MaterialIdx;  // Индекс материала этой сферы (ссылается на элемент в массиве `materials`)
+};
+
+// Структура для описания треугольника
+struct STriangle
+{
+	vec3 v1, v2, v3; // Координаты трех вершин треугольника
+	int MaterialIdx;   // Индекс материала этого треугольника
+};
+
+// Структура для описания камеры
+
+struct SCamera
+{
+	vec3 Position; // Положение камеры в пространстве (откуда исходят лучи)
+	vec3 View;     // Направление взгляда камеры (нормализованный вектор)
+	vec3 Up;       // Вектор "вверх" для камеры (нормализованный, перпендикулярен View)
+	vec3 Side;     // Вектор "вбок" для камеры (нормализованный, перпендикулярен View и Up)
+	vec2 Scale;    // Масштабные коэффициенты для преобразования экранных координат (glPosition.xy)
+	               // в направление луча на плоскости проекции. Влияет на поле зрения (FOV).
+};
+
+// Структура для описания луча
+struct SRay
+{
+	vec3 Origin;    // Начальная точка луча (откуда он исходит)
+	vec3 Direction; // Направление луча (нормализованный вектор)
+};
+
+// Структура для описания свойств материала
+struct SMaterial
+{
+	vec3 Color;          // Базовый цвет материала
+	vec4 LightCoeffs;    // Коэффициенты освещения по модели Фонга:
+	                     // .x (или .r) - коэффициент фонового освещения (ambient)
+	                     // .y (или .g) - коэффициент диффузного отражения (diffuse)
+	                     // .z (или .b) - коэффициент зеркального отражения (specular)
+	                     // .w (или .a) - показатель блеска (shininess) для зеркального компонента
+	float ReflectionCoef; // Коэффициент отражения (0.0 - нет отражения, 1.0 - идеальное зеркало)
+	float RefractionCoef; // Коэффициент преломления (в текущей версии кода не используется для симуляции преломления)
+	int MaterialType;    // Тип материала (DIFFUSE_REFLECTION или MIRROR_REFLECTION)
+};
+
+// Структура для хранения информации о пересечении луча с объектом
+struct SIntersection
+{
+	float Time;         // "Время" или расстояние вдоль луча до точки пересечения (параметр 't' в уравнении P = O + tD)
+	vec3 Point;         // Координаты точки пересечения в мировом пространстве
+	vec3 Normal;        // Нормаль к поверхности в точке пересечения (нормализованный вектор)
+	vec3 Color;         // Цвет материала объекта в точке пересечения (из SMaterial.Color)
+	vec4 LightCoeffs;   // Коэффициенты освещения материала (из SMaterial.LightCoeffs)
+	float ReflectionCoef; // Коэффициент отражения материала (из SMaterial.ReflectionCoef)
+	float RefractionCoef; // Коэффициент преломления материала (из SMaterial.RefractionCoef)
+	int MaterialType;   // Тип материала объекта (из SMaterial.MaterialType)
+};
+
+// Структура для луча, используемого в итеративной трассировке (стек)
+struct STracingRay
+{
+	SRay ray;             // Сам луч (начало и направление)
+	float contribution;   // Вклад этого луча в итоговый цвет пикселя (уменьшается при каждом отражении)
+	int depth;            // Глубина рекурсии (сколько раз луч уже отразился)
+};
+
+
+STracingRay stack[10];
+int stackSize = 0;
+
+bool isEmpty()
+{
+	return stackSize == 0;
+}
+
+// Добавляет луч в стек
+void pushRay(STracingRay ray)
+{
+	if (stackSize < 10)
+	{
+		stackSize = stackSize - 1;
+		return stack[stackSize];
+	}
+}
+
+// Извлекает (и удаляет) луч с вершины стека
+STracingRay popRay(){
+	stackSize = stackSize - 1;
+	return stack[stackSize]; // Возвращает элемент, который был на вершине
+}
+
+// Глобальные переменные для хранения объектов сцены и материалов.
+
+const int count_of_spheres = 3;
+const int count_of_triangles = 12; // 6 стен * 2 треугольника на стену = 12 треугольников для куба/комнаты
+STriangle triangles[count_of_triangles];
+SSphere spheres[count_of_spheres];
+SMaterial materials[2]; / Два типа материалов в сцен
+SCamera uCamera;
+
+// Функция генерации первичного луча из камеры через текущий пиксель
+SRay GenerateRay(SCamera uCamera)
+{
+// `glPosition.xy` - координаты текущего пикселя на полноэкранном квадрате (от -1 до 1).
+	// `uCamera.Scale` используется для контроля поля зрения (Field of View, FOV).
+	// Если `uCamera.Scale` = (1,1), то лучи покрывают область от (-1,-1) до (1,1) на воображаемой плоскости,
+	// отстоящей на 1 единицу от камеры в направлении `cam.View`.
+	vec2 coords = glPosition.xy * uCamera.Scale;
+	
+	// Рассчитываем направление луча:
+	// 1. Начинаем с основного направления взгляда камеры (`uCamera.View`).
+	// 2. Смещаем это направление вбок (`uCamera.Side * coords.x`) и вверх/вниз (`uCamera.Up * coords.y`)
+	//    в зависимости от координат пикселя на плоскости проекции.
+
+	vec3 direction = uCamera.View + uCamera.Side * coords.x + uCamera.Up * coords.y;
+	return SRay ( uCamera.Position, normalize(direction));
+}
+
+
+// Инициализация сцены: определение геометрии треугольников (комната) и сфер
+// `out` параметры означают, что функция будет изменять переданные массивы (глобальные `triangles` и `spheres`).
+
+void initializeDefaultScene(out STriangle triangles[count_of_triangles], out SSphere spheres[count_of_spheres])
+{
+/** TRIANGLES **/
+/*front wall */
+float coef = 3.0;/ Коэффициент для масштабирования размеров комнаты
+triangles[0].v3 = coef * vec3(-5.0, 5.0, 5.0);
+triangles[0].v2 = coef * vec3(5.0, 5.0, 5.0);
+triangles[0].v1 = coef * vec3(-5.0, -5.0, 5.0);
+triangles[0].MaterialIdx = 0;
+triangles[1].v1 = coef * vec3(5.0, -5.0, 5.0);
+triangles[1].v2 = coef * vec3(5.0, 5.0, 5.0);
+triangles[1].v3 = coef * vec3(-5.0, -5.0, 5.0);					
+triangles[1].MaterialIdx = 0;
+/* right wall */
+triangles[2].v3 = coef * vec3(5.0, 5.0, 5.0);
+triangles[2].v2 = coef * vec3(5.0, 5.0, -15.0);
+triangles[2].v1 = coef * vec3(5.0, -5.0, 5.0);
+triangles[2].MaterialIdx = 0;
+triangles[3].v1 = coef * vec3(5.0, -5.0, -15.0);
+triangles[3].v2 = coef * vec3(5.0, 5.0, -15.0);
+triangles[3].v3 = coef * vec3(5.0, -5.0, 5.0);
+triangles[3].MaterialIdx = 0;
+/* back wall */
+triangles[4].v3 = coef * vec3(-5.0,-5.0, -15.0);
+triangles[4].v2 = coef * vec3( 5.0,-5.0, -15.0);
+triangles[4].v1 = coef * vec3(-5.0, 5.0, -15.0);
+triangles[4].MaterialIdx = 0;
+triangles[5].v3 = coef * vec3( 5.0, 5.0, -15.0);
+triangles[5].v2 = coef * vec3(-5.0, 5.0, -15.0);
+triangles[5].v1 = coef * vec3( 5.0,-5.0, -15.0);
+triangles[5].MaterialIdx = 0;
+/* left wall */
+triangles[6].v1 = coef * vec3(-5.0,-5.0,-15.0);
+triangles[6].v2 = coef * vec3(-5.0, 5.0, 5.0);
+triangles[6].v3 = coef * vec3(-5.0, 5.0,-15.0);
+triangles[6].MaterialIdx = 0;
+triangles[7].v1 = coef * vec3(-5.0,-5.0,-15.0);
+triangles[7].v2 = coef * vec3(-5.0,-5.0, 5.0);
+triangles[7].v3 = coef * vec3(-5.0, 5.0, 5.0);
+triangles[7].MaterialIdx = 0;
+/* top wall */
+triangles[8].v3 = coef * vec3(-5.0,5.0,-15.0);
+triangles[8].v2 = coef * vec3(5.0, 5.0, -15.0);
+triangles[8].v1 = coef * vec3(-5.0, 5.0,5.0);
+triangles[8].MaterialIdx = 0;
+triangles[9].v1 = coef * vec3(5.0,5.0,5.0);
+triangles[9].v2 = coef * vec3(5.0, 5.0, -15.0);
+triangles[9].v3 = coef * vec3(-5.0, 5.0,5.0);
+triangles[9].MaterialIdx = 0;
+/* bottom wall */
+triangles[10].v1 = coef * vec3(-5.0,-5.0,-15.0);
+triangles[10].v2 = coef * vec3(5.0, -5.0, -15.0);
+triangles[10].v3 = coef * vec3(-5.0, -5.0,5.0);
+triangles[10].MaterialIdx = 0;
+triangles[11].v3 = coef * vec3(5.0,-5.0,5.0);
+triangles[11].v2 = coef * vec3(5.0,-5.0, -15.0);
+triangles[11].v1 = coef * vec3(-5.0, -5.0,5.0);
+triangles[11].MaterialIdx = 0;
+
+/** SPHERES **/
+spheres[0].Center = vec3(-1.0,-1.0,-2.0);
+spheres[0].Radius = 2.0;
+spheres[0].MaterialIdx = 0;
+spheres[1].Center = vec3(2.0,1.0,2.0);
+spheres[1].Radius = 1.0;
+spheres[1].MaterialIdx = 0;
+spheres[2].Center = vec3(3.0,-5.0,2.0);
+spheres[2].Radius = 4.0;
+spheres[2].MaterialIdx = 1;
+}
+
+
+// Функция проверки пересечения луча со сферой
+// `ray` передается по значению, поэтому `ray.Origin -= sphere.Center;` не изменит исходный луч.
+bool IntersectSphere (SSphere sphere, SRay ray, out float time )
+{	
+	ray.Origin -= sphere.Center;
+	
+	// Решаем квадратное уравнение вида At^2 + Bt + C = 0 для нахождения параметра 't' (время/расстояние).
+
+	float A = dot(ray.Direction, ray.Direction );
+	float B = dot(ray.Direction, ray.Origin );
+	float C = dot(ray.Origin, ray.Origin ) - sphere.Radius * sphere.Radius;
+	float D = B * B - A * C;
+	if (D > 0.0)
+	{
+		D = sqrt( D );
+		float t1 = (-B - D) / A;
+		float t2 = (-B + D) / A;
+		if(t1 < 0 && t2 < 0)
+			return false;
+		if(min(t1, t2) < 0)
+		{
+			time = max(t1,t2);
+			return true;
+		}
+		time = min(t1, t2);
+		return true;
+	}
+	return false;
+}
+
+// Функция проверки пересечения луча с треугольником (используется алгоритм Мёллера-Трумбора)
+bool IntersectTriangle (SRay ray, vec3 v1, vec3 v2, vec3 v3, out float time )
+// v1, v2, v3 - вершины треугольника
+{
+	time = -1;
+	vec3 A = v2 - v1;
+	vec3 B = v3 - v1;
+
+// Нормаль к плоскости треугольника, вычисленная через векторное произведение ребер.
+	vec3 N = cross(A,B);
+
+// Проверка, параллелен ли луч плоскости треугольника.
+	// Если скалярное произведение нормали и направления луча близко к нулю, они ортогональны (луч параллелен плоскости).
+	
+	float NdotRayDirection = dot(N, ray.Direction);
+	if (abs(NdotRayDirection) < 0.001) return false; // Луч параллелен плоскости.
+
+	// Вычисление d из уравнения плоскости (Ax + By + Cz = d, где (A,B,C) это N).
+	// d = dot(N, P), где P - любая точка на плоскости (например, v1).
+
+	float d = dot(N, v1); 
+
+	// Вычисление параметра t для точки пересечения луча (Origin + t*Direction) с плоскостью.
+	// t = -(dot(N, ray.Origin) - d_plane) / NdotRayDirection
+	// t = (d_plane - dot(N, ray.Origin)) / NdotRayDirection
+
+	float t = -(dot(N, ray.Origin) - d) / NdotRayDirection; 
+
+	// Если t < 0, пересечение находится позади начальной точки луча
+
+	if (t < 0) return false; 
+
+	// Вычисление точки пересечения P на плоскости.
+
+	vec3 P = ray.Origin + t * ray.Direction;
+
+	// Проверка, находится ли точка P внутри треугольника (метод "изнутри-снаружи").
+	vec3 C; // Временный вектор для результатов векторного произведения.
+
+
+	// Ребро 1 (v1 -> v2), вектор от v1 к P.
+	vec3 edge1 = v2 - v1;
+	vec3 VP1 = P - v1;
+	C = cross(edge1, VP1);
+	// Векторное произведение.
+	// Если P справа от ребра edge1 (относительно нормали N), то dot(N, C) будет < 0.
+
+
+	if (dot(N, C) < 0) return false;// P вне треугольника.
+
+	// Ребро 2 (v2 -> v3), вектор от v2 к P.
+	vec3 edge2 = v3 - v2;
+	vec3 VP2 = P - v2;
+	C = cross(edge2, VP2);
+
+	if (dot(N, C) < 0) return false; // P вне треугольника.
+
+
+	// Ребро 3 (v3 -> v1), вектор от v3 к P.
+	vec3 edge3 = v1 - v3;
+	vec3 VP3 = P - v3;
+	C = cross(edge3, VP3);
+	if (dot(N, C) < 0) return false; // P вне треугольника.
+
+	// Если все проверки пройдены, точка P находится внутри треугольника.
+	time = t; // Записываем расстояние до пересечения.
+	return true;  // Пересечение найдено.
+}
+
+
+
+
+// Основная функция трассировки: находит ближайшее пересечение данного луча с объектами сцены.
+// `ray` - текущий луч.
+// `spheres`, `triangles`, `materials` - массивы объектов сцены и их материалов.
+// `start` - минимальное расстояние для учета пересечения (для избежания самопересечений).
+// `final` - максимальное расстояние для учета пересечения.
+// `inout SIntersection intersect` - структура, которая будет заполнена информацией о ближайшем пересечении.
+// `inout` означает, что функция может читать и изменять эту переменную.
+
+bool Raytrace(SRay ray, SSphere spheres[count_of_spheres], STriangle triangles[count_of_triangles], SMaterial materials[2], float start, float final, inout SIntersection intersect)
+{
+	bool result = false;// Флаг, указывающий, было ли найдено пересечение.
+	float test = start;/ Временная переменная для хранения времени пересечения от функций Intersect*. 
+	Инициализация `start` здесь может быть не совсем корректна, т.к. intersect.Time используется как верхняя граница.
+
+
+
+	intersect.Time = final;// Инициализируем время ближайшего
+	пересечения максимальным значением. Ищем пересечения с t < intersect.Time.
+
+	// Проверка пересечения со всеми сферами в сцене.
+	for(int i = 0; i < count_of_spheres; i++)
+	{
+		SSphere sphere = spheres[i];// Текущая сфера для проверки.
+		// Пытаемся найти пересечение луча с текущей сферой.
+
+		if(IntersectSphere(sphere, ray, test ) && test < intersect.Time )
+        // Если пересечение найдено (test > 0) и оно ближе текущего ближайшего (test < intersect.Time)
+		{
+			intersect.Time = test;	// Обновляем время ближайшего пересечения.
+			intersect.Point = ray.Origin + ray.Direction * test; // Вычисляем координаты точки пересечения.
+			intersect.Normal = normalize ( intersect.Point - spheres[i].Center ); // Нормаль для сферы - от центра к точке.
+			
+			// Копируем свойства материала сферы в структуру пересечения.
+			intersect.Color = materials[0].Color;
+			intersect.LightCoeffs = materials[0].LightCoeffs;
+			intersect.ReflectionCoef = materials[0].ReflectionCoef;
+			intersect.RefractionCoef = materials[0].RefractionCoef;
+			if (i == 0)
+				intersect.MaterialType = DIFFUSE;  //Устанавливаем тип материала как DIFFUSE (матовый).
+			else
+				intersect.MaterialType = materials[0].MaterialType;
+			result = true; // Устанавливаем флаг, что пересечение найдено.
+		}
+	}
+
+	// Проверка пересечения со всеми треугольниками в сцене.
+	for(int i = 0; i < count_of_triangles; i++)
+	{
+		STriangle triangle = triangles[i]; // Текущий треугольник для проверки.
+
+		// Пытаемся найти пересечение луча с текущим треугольником.
+		if(IntersectTriangle(ray, triangle.v1, triangle.v2, triangle.v3, test) && test < intersect.Time)
+		{
+			intersect.Time = test; // Обновляем время ближайшего пересечения.
+			intersect.Point = ray.Origin + ray.Direction * test; // Координаты точки пересечения.
+
+
+			// Вычисление нормали для треугольника.
+				// Порядок (v1-v2, v3-v2) важен для направления нормали.
+			intersect.Normal = normalize(cross(triangle.v1 - triangle.v2, triangle.v3 - triangle.v2));
+
+			if(i < 2)
+				intersect.Color = vec3(0.1, 0.1, 0.1);
+			else if (i < 4)
+				intersect.Color = vec3(0.5, 0.6, 0.7);
+			else if (i < 6)
+				intersect.Color = vec3(0.6, 0.7, 0.8);
+			else if (i < 8)
+				intersect.Color = vec3(1, 0.56, 0.14);
+			else if (i < 10)
+				intersect.Color = vec3(1, 1, 1);
+			else if (i < 12)
+				intersect.Color = vec3(0, 0, 0);
+
+
+			// Свойства освещения, отражения и тип материала берутся из `materials[1]` для ВСЕХ треугольников.
+			// Это означает, что MaterialIdx, установленный для треугольников в initializeDefaultScene, игнорируется здесь,
+			// за исключением выбора цвета выше.
+			intersect.LightCoeffs = materials[1].LightCoeffs;
+			intersect.ReflectionCoef = materials[1].ReflectionCoef;
+			intersect.RefractionCoef = materials[1].RefractionCoef;
+			intersect.MaterialType = materials[1].MaterialType;
+			result = true;
+		}
+	}
+	return result; // Возвращает true, если было найдено хотя бы одно пересечение.
+}
+
+
+// Функция инициализации свойств материалов.
+// `out SMaterial materials[2]` - будет изменять глобальный массив `materials`.
+// Вызывается для КАЖДОГО пикселя.
+void initializeDefaultLightMaterials(out SMaterial materials[2])
+{
+	//** LIGHT **//
+	/** MATERIALS **/
+
+	// Общие коэффициенты освещения для материалов.
+	// .x = Ambient, .y = Diffuse, .z = Specular, .w = Shininess.
+	vec4 lightCoefs = vec4(0.4,0.9,0.0,512.0);
+	
+	// Определение первого материала (materials[0])
+	materials[0].Color = vec3(0.45, 0.46, 0.91);
+	materials[0].LightCoeffs = vec4(lightCoefs);
+	materials[0].ReflectionCoef = 0.4;
+	materials[0].RefractionCoef = 0.5;
+	materials[0].MaterialType = 2;
+	
+
+	// Определение второго материала (materials[1])
+	materials[1].Color = vec3(0.24, 0.62, 0.98);
+	materials[1].LightCoeffs = vec4(lightCoefs);
+	materials[1].ReflectionCoef = 0.5;
+	materials[1].RefractionCoef = 1.0;
+	materials[1].MaterialType = 1;
+	
+	
+}
+
+
+// Функция расчета цвета по модели освещения Фонга.
+// `intersect` - информация о точке пересечения.
+// `shadow` - коэффициент тени (1.0 - освещена, 0.0 - в тени).
+vec3 Phong (SIntersection intersect, float shadow)
+{	
+// Вектор от точки пересечения к источнику света, нормализованный.
+	vec3 light = normalize ( uLightPosition - intersect.Point );
+
+	// Диффузный компонент: интенсивность зависит от угла между нормалью и направлением на свет.
+	// max(..., 0.0) гарантирует, что учитывается только свет, падающий на лицевую сторону.
+	float diffuse = max(dot(light, intersect.Normal), 0.0);
+
+	// Вектор от точки пересечения к камере, нормализованный.
+	vec3 view = normalize(uCamera.Position - intersect.Point);
+
+	// Вектор отражения направления взгляда относительно нормали.
+	vec3 reflected= reflect( -view, intersect.Normal ); 
+
+
+	// Зеркальный компонент: интенсивность зависит от угла 
+	между отраженным вектором взгляда и направлением на свет.
+	// intersect.LightCoeffs.w - это показатель блеска (shininess).
+	float specular = pow(max(dot(reflected, light), 0.0), intersect.LightCoeffs.w);
+
+
+	// Итоговый цвет = Ambient + Diffuse * Shadow + Specular * Shadow (хотя specular компонент здесь не зависит от shadow).
+	// Ambient: intersect.LightCoeffs.x * intersect.Color
+	// Diffuse: intersect.LightCoeffs.y * diffuse_intensity * intersect.Color * shadow
+	// Specular: intersect.LightCoeffs.z * specular_intensity (обычно умножается на цвет света, здесь на цвет объекта или белый)
+
+
+	// Итоговый цвет = Ambient (фоновый компонент) + Diffuse * Shadow (диффузный )+ Specular (зеркальный компонент)
+
+
+	return intersect.LightCoeffs.x * intersect.Color + intersect.LightCoeffs.y * diffuse * intersect.Color * shadow + intersect.LightCoeffs.z * specular;
+
+	Ambient():
+	 Имитирует свет, который был многократно отражен от других поверхностей в сцене 
+	 и теперь равномерно освещает все объекты со всех сторон.
+	 Это как бы "общее" освещение сцены, которое не исходит из какого-то конкретного источника.
+	 Diffuse():
+	 Моделирует свет, который падает на шероховатую или матовую поверхность и рассеивается одинаково во всех направлениях.
+	 Яркость диффузного отражения зависит от угла падения света на поверхность, но не зависит от положения наблюдателя. Представьте себе матовую стену
+	 или кусок мела – они выглядят одинаково яркими, с какой бы стороны вы на них ни смотрели (если источник света не меняется).
+
+}
+
+
+
+
+// Функция для определения, находится ли точка пересечения в тени от источника света.
+float Shadow(SIntersection intersect)
+{
+	/*Point is lighted*/
+	float shadowing = 1.0; / Коэффициент тени: 1.0 = нет тени, 0.0 = полная тень.
+
+	// Направление от точки пересечения к источнику света.
+	vec3 direction = normalize(uLightPosition - intersect.Point);
+
+	// Расстояние от точки пересечения до источника света.
+	float distanceLight = distance(uLightPosition, intersect.Point);
+
+	// Создание "теневого" луча:
+	// Начало: точка пересечения, немного смещенная вдоль направления к свету (во избежание самозатенения).
+	// Направление: к источнику света.
+	SRay shadowRay = SRay(intersect.Point + direction * 0.001, direction);
+
+	/* ...test intersection this ray with each scene object */
+	SIntersection shadowIntersect; // Структура для информации о пересечении теневого луча.
+
+	// Инициализируем время пересечения очень большим значением.
+
+	shadowIntersect.Time = 1000000.0;
+
+	// Трассируем теневой луч. Ищем пересечения в диапазоне от 0 (от смещенной точки) до distanceLight.
+	// Если найдено какое-либо пересечение на этом отрезке, значит, точка в тени.
+	if(Raytrace(shadowRay, spheres, triangles, materials, 0, distanceLight, shadowIntersect))
+	{
+
+	/* this light source is invisible in the intercection point */
+	shadowing = 0.0;  // Найдено препятствие -> точка в тени.
+	
+	}
+	return shadowing; // Возвращаем коэффициент тени.
+}
+
+
+
+// Функция инициализации параметров камеры.
+// Вызывается для КАЖДОГО пикселя.
+SCamera initializeDefaultCamera()
+{
+ SCamera camera;
+ camera.Position = vec3(0.0, 0.0, -10.0); // Положение камеры.
+ camera.View = vec3(0.0, 0.0, 1.0); // Направление взгляда (вдоль положительной оси Z).
+ camera.Up = vec3(0.0, 1.0, 0.0); // Вектор "вверх" (вдоль положительной оси Y).
+
+ // Вектор "вбок" вычисляется как векторное произведение View и Up.
+	// Для View=(0,0,1) и Up=(0,1,0), Side будет (1,0,0) при правой системе координат.
+	// normalize(cross(View, Up))
+ camera.Side = vec3(1.0, 0.0, 0.0); // Жестко заданный вектор "вбок".
+ camera.Scale = vec2(1.0); // Масштаб для поля зрения
+ return camera; 
+}
+
+
+
+
+// Главная функция фрагментного шейдера, выполняется для каждого пикселя.
+void main(void)
+{
+
+	// Начальные и конечные значения "времени" (расстояния) для трассировки луча.
+	float start = 0; // Минимальное расстояние для пересечения. Должно быть > 0 для отраженных/теневых лучей.
+	float final = 1000000.0; // "Бесконечность" - максимальное расстояние поиска пересечений.
+	
+	// Инициализация глобальных переменных
+	uCamera = initializeDefaultCamera();  // Инициализация камеры.
+	SRay ray = GenerateRay(uCamera); // Генерация первичного луча из камеры.
+	initializeDefaultLightMaterials(materials); // Инициализация материалов.
+	SIntersection intersect; // Структура для хранения информации о ближайшем пересечении.
+	intersect.Time = 1000000.0; // Инициализация времени пересечения "бесконечностью".
+	vec3 resultColor = vec3(0.,0,0);	  // Итоговый цвет пикселя, начинаем с черного.
+	initializeDefaultScene ( triangles, spheres ); // Инициализация геометрии сцены.
+
+	// Создание первого элемента для стека трассировки (первичный луч).
+	STracingRay trRay = STracingRay(ray, 1, 0);  // ray, contribution=1.0, depth=0.
+	pushRay(trRay); // Помещаем первичный луч в стек.
+
+
+	// Цикл обработки лучей из стека (итеративная трассировка отражений).
+	while(!isEmpty()) // Пока стек не пуст.
+	{
+		trRay = popRay(); // Из влекаем луч из стека.
+		ray = trRay.ray; // Текущий луч для трассировки.
+
+		// Сбрасываем время пересечения для нового поиска.
+		// `start` и `final` определены, используются как min_t и max_t для Raytrace.
+
+		intersect.Time = 1000000.0;
+		start = 0;
+		final = 1000000.0;
+
+		// Трассируем текущий луч.
+		if (Raytrace(ray, spheres, triangles, materials, start, final, intersect) == true)
+		{
+		// Если найдено пересечение:
+			switch(intersect.MaterialType) // Определяем поведение в зависимости от типа материала.
+			{
+				case DIFFUSE_REFLECTION: // Матовый материал
+				{
+
+				// Рассчитываем коэффициент тени.
+					// Добавляем цвет от модели Фонга (с учетом тени) к итоговому цвету,
+					// умноженный на текущий "вклад" этого луча.
+
+					float shadowing = Shadow(intersect);
+					resultColor += trRay.contribution * Phong ( intersect, shadowing );
+					break;
+				}
+				case MIRROR_REFLECTION: // Зеркальный материал.
+				{
+
+					// Если коэффициент отражения < 1 (не идеальное зеркало),
+					// часть света может поглощаться/рассеиваться диффузно самой поверхностью зеркала.
+
+					if(intersect.ReflectionCoef < 1)
+					{
+					// Вклад от "собственного" цвета зеркала.
+						float contribution = trRay.contribution * (1 - intersect.ReflectionCoef);
+
+
+						float shadowing = Shadow(intersect); // Тень для собственного цвета зеркала.
+						resultColor += contribution * Phong(intersect, shadowing);
+					}
+
+					// Генерируем отраженный луч, если есть отражательная способность и не превышена глубина.
+					vec3 reflectDirection = reflect(ray.Direction, intersect.Normal); / Направление отраженного луча.
+					
+					float contribution = trRay.contribution * intersect.ReflectionCoef; // Создаем новый элемент для стека (отраженный луч).
+					// Начало отраженного луча немного смещено во избежание самопересечения.
+					// Глубина увеличивается
+					STracingRay reflectRay = STracingRay(SRay(intersect.Point + reflectDirection * 0.001, reflectDirection), contribution, trRay.depth + 1);
+					
+					
+					// Добавляем отраженный луч в стек, если глубина не превышена.
+					// Максимальная глубина 9 (0 до 9 включительно, т.к. стек размером 10).
+					if (trRay.depth < 10)
+						pushRay(reflectRay);
+					break;
+				}
+			}
+		} 
+		// Если луч ничего не пересек, его вклад просто теряется,
+		// и для этого пути трассировки цвет фона (если он есть) не добавляется.
+		// Первичный луч, не пересекший ничего, оставит пиксель черным.
+	}
+	// Записываем итоговый рассчитанный цвет в выходную переменную FragColor.
+	// Alpha-канал устанавливается в 1.0 (полностью непрозрачный).
+	FragColor = vec4 (resultColor, 1.0);
+}
